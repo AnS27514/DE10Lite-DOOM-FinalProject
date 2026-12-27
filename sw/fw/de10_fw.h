@@ -16,12 +16,17 @@
 #include <stdint.h>
 #include "memmap.h"
 
+/* Status word on the seven-segment displays (CSR_INPUT_HEX_STATUS, hw/verilog/hex_status_display.v). */
+#define DE10_STATUS_RUNNING     2u
+#define DE10_STATUS_ERROR       3u
+
 #define DE10_FW_EXIT_BASE       0xD0E00000u
 #define DE10_FW_FRAME_INFO_MAGIC   0x4D303144u    /* "D10M" little endian */
 #define DE10_FW_FRAME_INFO_ADDR    (FW_BASE + 0x10u)
 
+/* System clock: single definition is "sys_clk_hz" in config/memmap.json (-> SYS_CLK_HZ in memmap.h). */
 #ifndef DE10_SYS_CLK_HZ
-#define DE10_SYS_CLK_HZ 50000000u
+#define DE10_SYS_CLK_HZ ((uint32_t)SYS_CLK_HZ)
 #endif
 
 /* CSR register addresses (CSR_*) come from memmap.h, generated from config/memmap.json (LiteX csr.json). */
@@ -30,6 +35,7 @@
 static inline void de10_fw_exit(uint32_t code) __attribute__((noreturn));
 static inline void de10_fw_exit(uint32_t code)
 {
+    if (code) REG32(CSR_INPUT_HEX_STATUS) = DE10_STATUS_ERROR;
     REG32(CSR_CTRL_SCRATCH) = DE10_FW_EXIT_BASE | (code & 0xffu);
     for (;;) { }
 }

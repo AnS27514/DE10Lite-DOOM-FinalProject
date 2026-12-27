@@ -44,16 +44,19 @@ $(FWOBJ)/syscalls.o: $(FWDIR)/syscalls.c $(FWDIR)/de10_fw.h $(SW_DIR)include/mem
 $(FWOBJ)/de10_video.o: $(SW_DIR)port/de10_video.c $(wildcard $(SW_DIR)port/*.h)
 	@mkdir -p $(dir $@)
 	$(RVCC) $(CFLAGS_FWP) -c $< -o $@
+$(FWOBJ)/de10_input.o: $(SW_DIR)port/de10_input.c $(wildcard $(SW_DIR)port/*.h) $(SW_DIR)include/memmap.h
+	@mkdir -p $(dir $@)
+	$(RVCC) $(CFLAGS_FWP) -c $< -o $@
 
 define FW_RULES
 $(FWOBJ)/fw_main_$(1).o: $(SW_DIR)port/fw_main.c $(wildcard $(SW_DIR)port/*.h) $(FWDIR)/de10_fw.h $(SW_DIR)include/memmap.h
 	@mkdir -p $$(dir $$@)
 	$(RVCC) $(CFLAGS_FWP) $(FLAGS_$(1)) -c $$< -o $$@
-$(OUT_L2)/$(1).elf: $(FW_DOOM_OBJ) $(FWOBJ)/crt0.o $(FWOBJ)/syscalls.o $(FWOBJ)/de10_video.o $(FWOBJ)/fw_main_$(1).o $(FWDIR)/linker.ld $(SW_DIR)include/memmap.h
+$(OUT_L2)/$(1).elf: $(FW_DOOM_OBJ) $(FWOBJ)/crt0.o $(FWOBJ)/syscalls.o $(FWOBJ)/de10_video.o $(FWOBJ)/de10_input.o $(FWOBJ)/fw_main_$(1).o $(FWDIR)/linker.ld $(SW_DIR)include/memmap.h
 	@mkdir -p $(OUT_L2)
 	$(RVCC) $(RVARCH) $(OPT) -nostartfiles --specs=nosys.specs -T $(FWDIR)/linker.ld $(MEMDEFS) \
 	  -Wl,--gc-sections -Wl,--wrap=I_Error -Wl,-Map=$(OUT_L2)/$(1).map \
-	  $(FWOBJ)/crt0.o $(FW_DOOM_OBJ) $(FWOBJ)/syscalls.o $(FWOBJ)/de10_video.o $(FWOBJ)/fw_main_$(1).o -lm -o $$@
+	  $(FWOBJ)/crt0.o $(FW_DOOM_OBJ) $(FWOBJ)/syscalls.o $(FWOBJ)/de10_video.o $(FWOBJ)/de10_input.o $(FWOBJ)/fw_main_$(1).o -lm -o $$@
 	$(RVSIZE) $$@
 $(OUT_L2)/$(1).bin: $(OUT_L2)/$(1).elf
 	$(RVOBJCOPY) -O binary $$< $$@
