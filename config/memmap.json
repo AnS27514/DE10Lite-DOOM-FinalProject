@@ -1,4 +1,5 @@
 {
+  "sys_clk_hz": 50000000,
   "main_ram": {
     "base": "0x40000000",
     "size": "0x04000000"
@@ -12,22 +13,35 @@
   "l2_flush_size": "0x00004000",
   "heap_end": "0x42ffc000",
   "csr": {
-    "uart": "0xf0002000",
-    "timer0": "0xf0001800",
+    "uart": "0xf0002800",
+    "timer0": "0xf0002000",
     "ctrl_scratch": "0xf0000004",
-    "video_framebuffer": "0xf0002800"
+    "video_framebuffer": "0xf0003000",
+    "input": "0xf0001000"
   },
   "csr_regs": {
     "ctrl_reset": "0xf0000000",
     "ctrl_scratch": "0xf0000004",
     "ctrl_bus_errors": "0xf0000008",
-    "uart_rxtx": "0xf0002000",
-    "uart_txfull": "0xf0002004",
-    "uart_rxempty": "0xf0002008",
-    "uart_txempty": "0xf0002018",
-    "timer0_uptime_latch": "0xf0001820",
-    "timer0_uptime_cycles_hi": "0xf0001824",
-    "timer0_uptime_cycles_lo": "0xf0001828"
+    "uart_rxtx": "0xf0002800",
+    "uart_txfull": "0xf0002804",
+    "uart_rxempty": "0xf0002808",
+    "uart_txempty": "0xf0002818",
+    "timer0_uptime_latch": "0xf0002020",
+    "timer0_uptime_cycles_hi": "0xf0002024",
+    "timer0_uptime_cycles_lo": "0xf0002028",
+    "input_keys": "0xf0001000",
+    "input_switches": "0xf0001004",
+    "input_leds": "0xf0001008",
+    "input_gsensor_out": "0xf000100c",
+    "input_gsensor_in": "0xf0001010",
+    "input_keypad_rows": "0xf0001014",
+    "input_keypad_cols": "0xf0001018",
+    "input_matrix0_rows_0_3": "0xf000101c",
+    "input_matrix0_rows_4_7": "0xf0001020",
+    "input_matrix1_rows_0_3": "0xf0001024",
+    "input_matrix1_rows_4_7": "0xf0001028",
+    "input_hex_status": "0xf000102c"
   },
   "csr_source": "LiteX csr.json of the SoC build (hw/soc.py); refreshed by tools/gen_memmap.py --csr-json"
 }
