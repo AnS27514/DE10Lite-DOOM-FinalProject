@@ -212,6 +212,9 @@ static uint32_t mmio_read(uint32_t addr)
     uint32_t a = addr & ~3u;
     mmio_count++;
     if (a == REG_CTRL_SCRATCH) return scratch;
+    if (a == CSR_INPUT_KEYS) return 0x3u;           /* board inputs at rest: keys and keypad columns are active low */
+    if (a == CSR_INPUT_KEYPAD_COLS) return 0xFu;
+    if (a == CSR_INPUT_SWITCHES || a == CSR_INPUT_GSENSOR_IN) return 0u;
     if (a == REG_CTRL_RESET || a == REG_CTRL_BUSERR) return 0;
     if (a == REG_UART_TXFULL) return 0;
     if (a == REG_UART_RXEMPTY || a == REG_UART_TXEMPTY) return 1;
@@ -233,6 +236,7 @@ static void mmio_write(uint32_t addr, uint32_t v)
     }
     if (a == REG_UART_RXTX) { putchar((int)(v & 0xffu)); return; }
     if (a == REG_T0_LATCH) { if (v & 1u) latched_uptime = model_cycles(); return; }
+    if (a >= CSR_INPUT_BASE && a <= CSR_INPUT_HEX_STATUS) return;     /* board outputs: nothing to model */
     if (a == REG_CTRL_RESET) return;
     warn_csr_once(a, 1);
 }
