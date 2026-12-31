@@ -83,7 +83,8 @@ def add_board_input(soc, sim=False):
     from board_input import BoardInput
     inputs = BoardInput()
     soc.add_module(name="input", module=inputs)
-    soc.platform.add_source(os.path.join(ROOT, "hw", "verilog", "hex_status_display.v"))
+    for source in ("hex_status_display.v", "dot_matrix_scan.v", "pin_synchronizer.v"):
+        soc.platform.add_source(os.path.join(ROOT, "hw", "verilog", source))
     if not sim:
         from litex.build.generic_platform import Subsignal, Pins, IOStandard, Misc
         platform = soc.platform
