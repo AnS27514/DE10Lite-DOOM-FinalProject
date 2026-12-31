@@ -43,4 +43,11 @@ static inline uint32_t de10_clock_ms(const de10_clock_t *clock)
     return de10_fixed_time_ms(clock->frames + clock->idle_tics);
 }
 
+/* Wall-clock ms from sys_clk cycles (firmware, non-deterministic mode).  clk_hz comes from
+ * memmap.h SYS_CLK_HZ (config/memmap.json "sys_clk_hz"), never a literal. */
+static inline uint32_t de10_cycles_to_ms(uint64_t cycles, uint32_t clk_hz)
+{
+    return (uint32_t)(cycles / (clk_hz / 1000u));
+}
+
 #endif /* DE10_TIME_H */
