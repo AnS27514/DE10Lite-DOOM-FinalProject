@@ -8,6 +8,10 @@
                        in row k (line 0 is overwritten by line 1) and the last row is never written.  The fix moves every
                        row down by one and makes row 0 black; true line 0 is not recoverable (it must be black/letterbox
                        to compare against a reference).
+  --from-nibbles       indexed video (hw/indexed_video.py): the VGA pads carry a 4-bit channel value v as (v<<4)|v (the
+                       board's 4-bit pads see the high nibble).  Take v = high nibble and expand it exactly like the L1
+                       reference (de10_video.c): v -> RGB565 by bit replication (R4->R5, G4->G6, B4->B5) -> 8 bit by
+                       replication.  No pixel is altered otherwise; a wrong RTL pixel stays a wrong pixel.
   --expand-replicate   expand the 5/6/5-bit pad values to 8 bit by bit replication (v | v>>5 for R,B; v | v>>6 for G),
                        the same way as the PC reference (L1) writes RGB565 to PNG.  The pads carry v<<3 / v<<2 because
                        LiteX VideoFrameBuffer (litex/soc/cores/video.py, depth 16) pads the low bits with zeros; this
@@ -63,10 +67,25 @@ def expand_replicate(data):
     return bytes(out)
 
 
+def expand_nibbles(data):
+    """High nibble of each pad byte -> the 8-bit value L1 produces for that 4-bit channel value."""
+    r8, g8 = [], []
+    for v in range(16):
+        r5 = (v << 1) | (v >> 3)
+        g6 = (v << 2) | (v >> 2)
+        r8.append((r5 << 3) | (r5 >> 2))
+        g8.append((g6 << 2) | (g6 >> 4))
+    out = bytearray(data)
+    for i in range(0, len(out), 4):
+        out[i], out[i + 1], out[i + 2] = r8[out[i] >> 4], g8[out[i + 1] >> 4], r8[out[i + 2] >> 4]
+    return bytes(out)
+
+
 def main(argv):
     argv = list(argv)
     fix = "--fix-sim-video" in argv
     rep = "--expand-replicate" in argv
+    nib = "--from-nibbles" in argv
     argv = [a for a in argv if not a.startswith("--")]
     if len(argv) != 3:
         print(__doc__)
@@ -74,6 +93,8 @@ def main(argv):
     w, h, frame, data = read_raw(argv[1])
     if fix:
         data = fix_rows(w, h, data)
+    if nib:
+        data = expand_nibbles(data)
     if rep:
         data = expand_replicate(data)
     write_png(argv[2], w, h, data)

@@ -1,7 +1,7 @@
 /* syscalls.c - newlib stubs for the bare-metal DOOM firmware.
  *   _sbrk   : HEAP_BASE .. HEAP_END (new memory is zeroed on first use)
  *   files   : read-only "doom1.wad" from WAD_BASE (word 0 = length, content from WAD_BASE+4)
- *   _write  : fd 1/2 -> UART CSR, plus a copy in SDRAM above the framebuffer (LOG_BASE: word 0 = length, then
+ *   _write  : fd 1/2 -> UART CSR, plus a copy in SDRAM above the WAD window (LOG_BASE: word 0 = length, then
  *             text) that the host can read over JTAG when no UART adapter is wired up
  * Busy-wait loops here never call DG_SleepMs (the clock in de10_time.h only moves with frames/sleeps from DOOM).
  */
@@ -44,7 +44,7 @@ static void uart_putc(char c)
     REG32(CSR_UART_RXTX) = (uint8_t)c;
 }
 
-#define LOG_BASE (WAD_BASE + WAD_MAX + 0x100000u)   /* 0x43900000: the framebuffer ends below 0x438A0000 */
+#define LOG_BASE (WAD_BASE + WAD_MAX)
 #define LOG_MAX  0x4000u
 static uint32_t log_len;           /* .bss: restarts at 0 on every boot */
 

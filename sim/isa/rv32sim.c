@@ -6,6 +6,8 @@
  *     cycles = instr * CPI_base + (I_miss + D_miss) * miss_penalty
  * MMIO (LiteX CSR layout, addresses from sw/include/memmap.h): UART tx -> stdout, timer0 uptime = model cycles,
  * ctrl_scratch write = frame event / exit.  Protocol: sw/fw/de10_fw.h, usage: sim/isa/README.md.
+ * Video: 64000-byte VRAM at vram_base and 256 x 12-bit palette at palette_base (single-cycle, no cache model),
+ * CSR video_vblank / video_frame_count derived from the model cycles (60 Hz, 45 of 525 lines blanked).
  *
  * Build: make -C sim/isa   (gcc -O2)
  */
@@ -18,6 +20,7 @@
 
 #include "memmap.h"
 #include "de10_video.h"
+#include "de10_input.h"
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 
@@ -28,6 +31,11 @@
 
 #define RAM_BASE ((uint32_t)MAIN_RAM_BASE)
 #define RAM_SIZE ((uint32_t)MAIN_RAM_SIZE)
+
+#define VRAM_WIN_BASE  ((uint32_t)VRAM_BASE)            /* 64 KiB window: 64000 bytes VRAM */
+#define PAL_WIN_BASE   ((uint32_t)PALETTE_BASE)         /* 64 KiB window: 256 words */
+#define WIN_SIZE       0x10000u
+#define VRAM_BYTES     ((uint32_t)VRAM_SIZE)
 
 #define MMIO_BASE 0xF0000000u   /* LiteX CSR region (everything at or above this address is MMIO) */
 /* CSR addresses: CSR_* from memmap.h (generated from config/memmap.json / LiteX csr.json) */
@@ -41,6 +49,8 @@
 #define REG_T0_LATCH      ((uint32_t)CSR_TIMER0_UPTIME_LATCH)
 #define REG_T0_HI         ((uint32_t)CSR_TIMER0_UPTIME_CYCLES_HI)
 #define REG_T0_LO         ((uint32_t)CSR_TIMER0_UPTIME_CYCLES_LO)
+#define REG_VBLANK        ((uint32_t)CSR_VIDEO_VBLANK)
+#define REG_FRAME_COUNT   ((uint32_t)CSR_VIDEO_FRAME_COUNT)
 
 /* ---- cache model --------------------------------------------------------------------------- */
 typedef struct {
@@ -79,6 +89,8 @@ typedef struct {
 } frame_record_t;
 
 static uint8_t *ram;
+static uint8_t vram[VRAM_BYTES];
+static uint16_t palette_rgb444[256];          /* hardware palette: R[11:8] G[7:4] B[3:0] */
 static uint32_t x[32];
 static uint32_t pc;
 
@@ -146,6 +158,45 @@ static inline const uint8_t *ram_ptr(uint32_t addr, uint32_t len)
     return ram + off;
 }
 
+/* ---- video timing model: 640x480@60, 525 lines, vblank = last 45 lines (vcount 481..524, 0) ----------------------- */
+#define VIDEO_FRAME_CYCLES (sys_clk_hz / 60u)          /* 833333 at 50 MHz */
+static inline uint64_t video_vblank_start(void) { return (uint64_t)VIDEO_FRAME_CYCLES * 480u / 525u; }
+static inline uint32_t video_vblank(void)
+{
+    return (model_cycles() % VIDEO_FRAME_CYCLES) >= video_vblank_start();
+}
+static inline uint32_t video_frame_count(void)          /* entries into vblank so far */
+{
+    uint64_t t = model_cycles(), vs = video_vblank_start();
+    return t < vs ? 0u : (uint32_t)((t - vs) / VIDEO_FRAME_CYCLES + 1u);
+}
+
+static inline const uint8_t *mem_ptr(uint32_t addr, uint32_t len)
+{
+    if (addr - VRAM_WIN_BASE < VRAM_BYTES && addr - VRAM_WIN_BASE + len <= VRAM_BYTES) return vram + (addr - VRAM_WIN_BASE);
+    return ram_ptr(addr, len);
+}
+
+static void vram_png(const char *path)
+{
+    static uint8_t rgb[DE10_SCREEN_WIDTH * DE10_SCREEN_HEIGHT * 3];
+    int x_pos, y_pos;
+    memset(rgb, 0, sizeof rgb);
+    for (y_pos = 0; y_pos < 2 * DE10_SOURCE_HEIGHT; y_pos++)
+        for (x_pos = 0; x_pos < DE10_SCREEN_WIDTH; x_pos++) {
+            uint16_t color = palette_rgb444[vram[(y_pos / 2) * DE10_SOURCE_WIDTH + x_pos / 2]];
+            uint8_t *pixel = &rgb[3 * ((size_t)(y_pos + DE10_SCREEN_TOP_BORDER) * DE10_SCREEN_WIDTH + x_pos)];
+            /* 4-bit hardware value v: same quantisation chain as L1 (v -> RGB565 by bit replication -> 8 bit) */
+            de10_rgb565_to_rgb8(de10_rgb565_from_rgb8((uint8_t)(((color >> 8) & 15) << 4), (uint8_t)(((color >> 4) & 15) << 4),
+                                                      (uint8_t)((color & 15) << 4)), &pixel[0], &pixel[1], &pixel[2]);
+        }
+    if (!stbi_write_png(path, DE10_SCREEN_WIDTH, DE10_SCREEN_HEIGHT, 3, rgb, DE10_SCREEN_WIDTH * 3)) {
+        fprintf(stderr, "rv32sim: cannot write %s\n", path); exit(1);
+    }
+}
+
+static void input_apply(uint32_t frame);
+
 static void on_frame(uint32_t n)
 {
     uint32_t info_magic = 0, index_addr = 0, palette_addr = 0, gametic = 0;
@@ -175,7 +226,7 @@ static void on_frame(uint32_t n)
     for (i = 0; i < dump_count; i++) {
         if (!dump_done[i] && dump_frames[i] == n) {
             char p[600];
-            const uint8_t *index_frame = ram_ptr(index_addr, DE10_SOURCE_WIDTH * DE10_SOURCE_HEIGHT);
+            const uint8_t *index_frame = mem_ptr(index_addr, DE10_SOURCE_WIDTH * DE10_SOURCE_HEIGHT);
             const uint8_t *palette = ram_ptr(palette_addr, 768);
             if (info_magic != FRAME_INFO_MAGIC || !index_frame || !palette) {
                 fprintf(stderr, "rv32sim: frame %u: frame info invalid, cannot dump index buffer\n", n); exit(4);
@@ -189,35 +240,123 @@ static void on_frame(uint32_t n)
     }
     for (i = 0; i < png_count; i++) {
         if (!pngs[i].done && pngs[i].frame == n) {
-            static uint8_t rgb[DE10_SCREEN_WIDTH * DE10_SCREEN_HEIGHT * 3];
-            const uint8_t *fb = ram_ptr((uint32_t)FB_BASE, DE10_SCREEN_WIDTH * DE10_SCREEN_HEIGHT * 2);
-            int k;
-            if (!fb) { fprintf(stderr, "rv32sim: fb_base outside RAM\n"); exit(4); }
-            for (k = 0; k < DE10_SCREEN_WIDTH * DE10_SCREEN_HEIGHT; k++) {
-                uint16_t x_pos = (uint16_t)(fb[2 * k] | (fb[2 * k + 1] << 8));
-                de10_rgb565_to_rgb8(x_pos, &rgb[3 * k], &rgb[3 * k + 1], &rgb[3 * k + 2]);
-            }
-            if (!stbi_write_png(pngs[i].path, DE10_SCREEN_WIDTH, DE10_SCREEN_HEIGHT, 3, rgb, DE10_SCREEN_WIDTH * 3)) {
-                fprintf(stderr, "rv32sim: cannot write %s\n", pngs[i].path); exit(1);
-            }
+            vram_png(pngs[i].path);
             pngs[i].done = 1;
         }
     }
+    input_apply(n);
     if (!run_to_end && all_dumps_done()) { exit_requested = 1; exit_code = 0; }
     if (stop_frame && n >= stop_frame) { exit_requested = 1; exit_code = 0; }
 }
 
+/* ---- board input model: KEY/SW/LEDR registers, bit-banged SPI to a register-level ADXL345, --input script --------- */
+/* Register map comes from de10_input.h (memmap.h CSR_INPUT_* wins once generated).  KEYS reset to 0x3 (not pressed). */
+static uint32_t input_keys = 0x3u, input_switches = 0, input_leds = 0, gsensor_out_reg = DE10_GSENSOR_SCLK | DE10_GSENSOR_CS_N;
+static int sensor_present;                         /* --input given: the sensor is attached; otherwise SDO floats high */
+static int tilt_x, tilt_y, tilt_z = 256;
+static uint8_t adxl_regs[64];
+static int spi_phase, spi_bit_count, spi_sdo, spi_is_read, spi_multibyte;  /* phase 0 idle, 1 command, 2 data */
+static uint32_t spi_register_addr, spi_shift_register;
+
+typedef struct { uint32_t frame; int kind; int a, b, c; } input_event_t;   /* kind 0 key0, 1 key1, 2 sw, 3 tilt */
+static input_event_t input_events[4096];
+static int input_event_count, next_input_event;
+
+static uint8_t adxl_reg_value(uint32_t a)
+{
+    if (a >= 0x32 && a <= 0x37 && (adxl_regs[0x2D] & 0x08)) {
+        int v = (a < 0x34) ? tilt_x : (a < 0x36) ? tilt_y : tilt_z;
+        return (uint8_t)((a & 1u) ? ((v >> 8) & 0xff) : (v & 0xff));
+    }
+    if (a == 0x00) return 0xE5;
+    return adxl_regs[a & 63u];
+}
+
+static void gsensor_write(uint32_t v)
+{
+    uint32_t old = gsensor_out_reg;
+    int sclk_o = (int)(old & DE10_GSENSOR_SCLK), sclk_n = (int)(v & DE10_GSENSOR_SCLK);
+    int cs_o = (int)(old & DE10_GSENSOR_CS_N), cs_n = (int)(v & DE10_GSENSOR_CS_N);
+    gsensor_out_reg = v;
+    if (!sensor_present) return;
+    if (cs_n) { spi_phase = 0; spi_sdo = 0; return; }
+    if (cs_o && !cs_n) { spi_phase = 1; spi_bit_count = 0; spi_shift_register = 0; spi_sdo = 0; }
+    if (sclk_o && !sclk_n) {                       /* falling edge: slave drives the next SDO bit */
+        spi_sdo = (spi_phase == 2 && spi_is_read) ? (adxl_reg_value(spi_register_addr) >> (7 - spi_bit_count)) & 1 : 0;
+    } else if (!sclk_o && sclk_n) {                /* rising edge: slave samples SDI */
+        spi_shift_register = (spi_shift_register << 1) | ((v & DE10_GSENSOR_SDI) ? 1u : 0u);
+        if (++spi_bit_count == 8) {
+            spi_bit_count = 0;
+            if (spi_phase == 1) {
+                spi_is_read = (spi_shift_register >> 7) & 1; spi_multibyte = (spi_shift_register >> 6) & 1; spi_register_addr = spi_shift_register & 0x3Fu; spi_phase = 2;
+            } else {
+                if (!spi_is_read) adxl_regs[spi_register_addr & 63u] = (uint8_t)spi_shift_register;
+                if (spi_multibyte || !spi_is_read) spi_register_addr = (spi_register_addr + 1u) & 0x3Fu;   /* single read keeps the address */
+            }
+            spi_shift_register = 0;
+        }
+    }
+}
+
+static uint32_t gsensor_read(void)
+{
+    if (!sensor_present) return 1u;                  /* floating bus reads high: DEVID 0xFF, no sensor */
+    return (uint32_t)(spi_sdo & 1);
+}
+
+/* script lines: "<frame> key0|key1 down|up", "<frame> sw <n> on|off", "<frame> tilt <x> <y> [z]"; '#' comments */
+static void load_input_script(const char *path)
+{
+    char line[256];
+    FILE *f = fopen(path, "r");
+    if (!f) { fprintf(stderr, "rv32sim: cannot open input script %s\n", path); exit(1); }
+    sensor_present = 1;
+    while (fgets(line, sizeof line, f)) {
+        char kind[16] = "", s1[16] = "", s2[16] = "", s3[16] = "", *h = strchr(line, '#');
+        unsigned fr; int n;
+        input_event_t e;
+        if (h) *h = 0;
+        n = sscanf(line, "%u %15s %15s %15s %15s", &fr, kind, s1, s2, s3);
+        if (n < 2) continue;
+        memset(&e, 0, sizeof e); e.frame = fr; e.c = 256;
+        if (!strcmp(kind, "key0") || !strcmp(kind, "key1")) { e.kind = kind[3] - '0'; e.a = !strcmp(s1, "down"); }
+        else if (!strcmp(kind, "sw")) { e.kind = 2; e.a = atoi(s1); e.b = !strcmp(s2, "on"); }
+        else if (!strcmp(kind, "tilt")) { e.kind = 3; e.a = atoi(s1); e.b = atoi(s2); if (n >= 5) e.c = atoi(s3); }
+        else { fprintf(stderr, "rv32sim: bad input script line: %s", line); exit(1); }
+        if (input_event_count && fr < input_events[input_event_count - 1].frame) { fprintf(stderr, "rv32sim: input script not sorted by frame\n"); exit(1); }
+        if (input_event_count >= 4096) { fprintf(stderr, "rv32sim: input script too long\n"); exit(1); }
+        input_events[input_event_count++] = e;
+    }
+    fclose(f);
+}
+
+static void input_apply(uint32_t frame)           /* run every script line due at or before this frame */
+{
+    while (next_input_event < input_event_count && input_events[next_input_event].frame <= frame) {
+        input_event_t *e = &input_events[next_input_event++];
+        if (e->kind <= 1) { if (e->a) input_keys &= ~(1u << e->kind); else input_keys |= 1u << e->kind; }
+        else if (e->kind == 2) { if (e->b) input_switches |= 1u << e->a; else input_switches &= ~(1u << e->a); }
+        else { tilt_x = e->a; tilt_y = e->b; tilt_z = e->c; }
+    }
+}
 static uint32_t mmio_read(uint32_t addr)
 {
     uint32_t a = addr & ~3u;
     mmio_count++;
     if (a == REG_CTRL_SCRATCH) return scratch;
-    if (a == CSR_INPUT_KEYS) return 0x3u;           /* board inputs at rest: keys and keypad columns are active low */
-    if (a == CSR_INPUT_KEYPAD_COLS) return 0xFu;
-    if (a == CSR_INPUT_SWITCHES || a == CSR_INPUT_GSENSOR_IN) return 0u;
     if (a == REG_CTRL_RESET || a == REG_CTRL_BUSERR) return 0;
     if (a == REG_UART_TXFULL) return 0;
+    if (a == CSR_INPUT_KEYS) return input_keys;
+    if (a == CSR_INPUT_SWITCHES) return input_switches;
+    if (a == CSR_INPUT_LEDS) return input_leds;
+    if (a == CSR_INPUT_GSENSOR_IN) return gsensor_read();
+    if (a == CSR_INPUT_GSENSOR_OUT) return gsensor_out_reg;
+#ifdef CSR_INPUT_KEYPAD_COLS
+    if (a == CSR_INPUT_KEYPAD_COLS) return 0xFu;         /* no keypad attached: columns pulled up */
+#endif
     if (a == REG_UART_RXEMPTY || a == REG_UART_TXEMPTY) return 1;
+    if (a == REG_VBLANK) return video_vblank();
+    if (a == REG_FRAME_COUNT) return video_frame_count();
     if (a == REG_T0_HI) return (uint32_t)(latched_uptime >> 32);
     if (a == REG_T0_LO) return (uint32_t)latched_uptime;
     warn_csr_once(a, 0);
@@ -234,9 +373,15 @@ static void mmio_write(uint32_t addr, uint32_t v)
         else if (v < EXIT_BASE) on_frame(v);
         return;
     }
+    if (a == CSR_INPUT_LEDS) { input_leds = v & 0x3FFu; return; }
+    if (a == CSR_INPUT_HEX_STATUS) return;                  /* seven-segment status word: nothing to model */
+    if (a == CSR_INPUT_GSENSOR_OUT) { gsensor_write(v); return; }
+#ifdef CSR_INPUT_KEYPAD_ROWS
+    if (a == CSR_INPUT_KEYPAD_ROWS) return;
+    if (a == CSR_INPUT_MATRIX0_ROWS_0_3 || a == CSR_INPUT_MATRIX0_ROWS_4_7 || a == CSR_INPUT_MATRIX1_ROWS_0_3 || a == CSR_INPUT_MATRIX1_ROWS_4_7) return;
+#endif
     if (a == REG_UART_RXTX) { putchar((int)(v & 0xffu)); return; }
     if (a == REG_T0_LATCH) { if (v & 1u) latched_uptime = model_cycles(); return; }
-    if (a >= CSR_INPUT_BASE && a <= CSR_INPUT_HEX_STATUS) return;     /* board outputs: nothing to model */
     if (a == REG_CTRL_RESET) return;
     warn_csr_once(a, 1);
 }
@@ -270,6 +415,14 @@ static inline uint32_t load_mem(uint32_t addr, uint32_t size, int is_signed)
         if (size == 2) { uint16_t h; memcpy(&h, ram + off, 2); return is_signed ? (uint32_t)(int32_t)(int16_t)h : h; }
         { uint8_t b = ram[off]; return is_signed ? (uint32_t)(int32_t)(int8_t)b : b; }
     }
+    if (addr - VRAM_WIN_BASE < WIN_SIZE) {                  /* VRAM: single-cycle, uncached */
+        uint32_t o = addr - VRAM_WIN_BASE;
+        if (o + size > VRAM_BYTES) bad_access(addr, "load");
+        if (size == 4) { memcpy(&v, vram + o, 4); return v; }
+        if (size == 2) { uint16_t h; memcpy(&h, vram + o, 2); return is_signed ? (uint32_t)(int32_t)(int16_t)h : h; }
+        { uint8_t b = vram[o]; return is_signed ? (uint32_t)(int32_t)(int8_t)b : b; }
+    }
+    if (addr - PAL_WIN_BASE < WIN_SIZE) return 0;           /* palette is write-only */
     if (addr >= MMIO_BASE) {
         v = mmio_read(addr);
         if (size == 4) return v;
@@ -291,6 +444,19 @@ static inline void store_mem(uint32_t addr, uint32_t size, uint32_t v)
         if (size == 4) memcpy(ram + off, &v, 4);
         else if (size == 2) { uint16_t h = (uint16_t)v; memcpy(ram + off, &h, 2); }
         else ram[off] = (uint8_t)v;
+        return;
+    }
+    if (addr - VRAM_WIN_BASE < WIN_SIZE) {
+        uint32_t o = addr - VRAM_WIN_BASE;
+        if (o + size > VRAM_BYTES) bad_access(addr, "store");
+        if (size == 4) memcpy(vram + o, &v, 4);
+        else if (size == 2) { uint16_t h = (uint16_t)v; memcpy(vram + o, &h, 2); }
+        else vram[o] = (uint8_t)v;
+        return;
+    }
+    if (addr - PAL_WIN_BASE < WIN_SIZE) {
+        if (size != 4 || (addr & 3u)) bad_access(addr, "non-word palette store");
+        palette_rgb444[(addr - PAL_WIN_BASE) >> 2 & 255u] = (uint16_t)(v & 0xfffu);
         return;
     }
     if (addr >= MMIO_BASE) { mmio_write(addr, v); return; }
@@ -315,10 +481,18 @@ static uint32_t csr_read(uint32_t csr)
 /* ---- main loop -------------------------------------------------------------------------------- */
 static int64_t max_instr = -1;
 
+/* --pc-hist: per instruction word, counted from frame HIST_FIRST_FRAME on (skips start-up and the screen wipe). */
+#define HIST_FIRST_FRAME 40u
+typedef struct { uint64_t instr, imiss, dmiss, stores; } pc_hist_t;
+static pc_hist_t *hist;
+static const char *hist_path;
+
 static void run(void)
 {
     uint32_t last_iline = 0xFFFFFFFFu;
     const uint32_t line_shift = icache.line_shift;
+    uint32_t h_prev = 0;
+    uint64_t h_dmiss = 0, h_store = 0;
     for (;;) {
         uint32_t instruction, opcode, rd, f3, rs1, rs2, f7, next_pc, v, a, b;
         uint32_t off = pc - RAM_BASE;
@@ -326,9 +500,16 @@ static void run(void)
             fprintf(stderr, "rv32sim: bad fetch at pc=0x%08" PRIx32 " (instr %" PRIu64 ")\n", pc, instruction_count);
             exit(3);
         }
+        if (hist) {                 /* data accesses counted since the last fetch belong to that instruction */
+            hist[h_prev].dmiss += dmiss_count - h_dmiss;
+            hist[h_prev].stores += store_count - h_store;
+            h_dmiss = dmiss_count; h_store = store_count;
+            h_prev = frame_count >= HIST_FIRST_FRAME ? off >> 2 : RAM_SIZE >> 2;
+            hist[h_prev].instr++;
+        }
         if ((pc >> line_shift) != last_iline) {
             last_iline = pc >> line_shift;
-            if (cache_access(&icache, pc, 1)) imiss_count++;
+            if (cache_access(&icache, pc, 1)) { imiss_count++; if (hist) hist[h_prev].imiss++; }
         }
         memcpy(&instruction, ram + off, 4);
         instruction_count++;
@@ -474,7 +655,7 @@ static void usage(void)
         "  --store-alloc        D$ allocates on store miss (default: write-through, no write-allocate)\n"
         "  --clk-hz N           system clock for the cycle->time conversion in the report (default 50000000)\n"
         "  --dump-index N[,M..] write frame_N.idx (64000 B) and frame_N.pal (768 B) into --out-dir\n"
-        "  --png N:PATH         write the 640x480 RGB565 framebuffer of frame N as PNG (repeatable)\n"
+        "  --png N:PATH         render VRAM + hardware palette of frame N (640x480, 4-bit as L1) to PNG (repeatable)\n"
         "  --out-dir DIR        (default .)\n"
         "  --run-to-end         do not stop when all dumps/pngs are written\n"
         "  --stop-frame N       stop (exit 0) after frame N\n"
@@ -482,13 +663,14 @@ static void usage(void)
         "  --fill HEX           fill RAM with this byte before loading (default 0)\n"
         "  --frame-csv FILE     per-frame counters\n"
         "  --stats FILE         summary as key=value lines\n"
+        "  --input FILE         board input script (KEY/SW/ADXL345 tilt per frame, see README); attaches the ADXL345 model\n"
         "  --quiet              no summary on stderr\n"
         "exit status: firmware exit code (0 = OK), 3 = simulator fault, 4 = dump error, 5 = --max-instr\n");
 }
 
 int main(int argc, char **argv)
 {
-    const char *image = NULL, *csv_path = NULL, *stats_path = NULL;
+    const char *image = NULL, *csv_path = NULL, *stats_path = NULL, *input_path = NULL;
     uint32_t icb = 4096, dcb = 4096, line = 32;
     int fill = 0, i;
     FILE *f;
@@ -522,7 +704,9 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--fill") && i + 1 < argc) fill = (int)strtoul(argv[++i], NULL, 16);
         else if (!strcmp(a, "--frame-csv") && i + 1 < argc) csv_path = argv[++i];
         else if (!strcmp(a, "--stats") && i + 1 < argc) stats_path = argv[++i];
+        else if (!strcmp(a, "--input") && i + 1 < argc) input_path = argv[++i];
         else if (!strcmp(a, "--quiet")) quiet = 1;
+        else if (!strcmp(a, "--pc-hist") && i + 1 < argc) hist_path = argv[++i];
         else if (a[0] == '-') { usage(); return 1; }
         else image = a;
     }
@@ -542,11 +726,25 @@ int main(int argc, char **argv)
     cache_init(&icache, icb, line);
     cache_init(&dcache, dcb, line);
     pc = (uint32_t)FW_BASE;
+    if (input_path) { load_input_script(input_path); input_apply(0); }
+
+    if (hist_path) hist = (pc_hist_t *)calloc((RAM_SIZE >> 2) + 1, sizeof *hist);
 
     t0 = clock();
     run();
     secs = (double)(clock() - t0) / CLOCKS_PER_SEC;
     fflush(stdout);
+
+    if (hist) {                                 /* text lines: address instructions imiss dmiss stores */
+        FILE *h = fopen(hist_path, "w");
+        uint32_t w;
+        if (!h) { fprintf(stderr, "rv32sim: cannot write %s\n", hist_path); return 1; }
+        for (w = 0; w < (RAM_SIZE >> 2); w++)
+            if (hist[w].instr)
+                fprintf(h, "%" PRIx32 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n", (uint32_t)(RAM_BASE + 4u * w),
+                        hist[w].instr, hist[w].imiss, hist[w].dmiss, hist[w].stores);
+        fclose(h);
+    }
 
     {
         uint64_t cyc = model_cycles();

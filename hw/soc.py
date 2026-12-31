@@ -5,13 +5,12 @@
   hw/soc.py --board [litex-boards options] generate the Quartus project (no Quartus run by default)
 
 Parameters (memory map) are read from config/memmap.json.  Both entry points use the same
-CPU variant, SDRAM module and framebuffer parameters:
+CPU variant, SDRAM module and video block:
   CPU          VexRiscv "standard" (rv32im, I$/D$)
   SDRAM        IS42S16320 (64 MiB, 16-bit SDR), main_ram at 0x40000000
   timer0       uptime enabled
-  video        640x480@60 framebuffer, RGB565, base = fb_base
-  board        KEY/SW/tilt/keypad, dot matrices, seven-segment status (hw/board_input.py)
-  loader       firmware / WAD upload over the USB-Blaster (hw/jtag_loader.py, sw/bios/jtagboot.c)
+  video        hw/indexed_video.py: 320x200 8-bit VRAM (on-chip, 64000 B at vram_base) + 256x12-bit palette,
+               640x480@60 scan-out 2x2; no SDRAM framebuffer, no DMA
 """
 import json
 import os
@@ -24,22 +23,23 @@ MEMMAP = os.path.join(ROOT, "config", "memmap.json")
 CPU_TYPE = "vexriscv"
 CPU_VARIANT = "standard"
 SDRAM_MODULE = "IS42S16320"
+VGA_CLK_FREQ = 25.2e6           # pixel clock (board vga_pll and sim "vga_clk"): independent of sys_clk
 
 
 def _memmap_sys_clk():
-    """sys_clk in Hz: config/memmap.json "sys_clk_hz" is the single definition (firmware and L3/L4 read it)."""
+    """sys_clk in Hz: config/memmap.json "sys_clk_hz" is the single definition (firmware, bench and L3/L4 read it)."""
     with open(MEMMAP, encoding="utf-8") as f:
         return float(json.load(f)["sys_clk_hz"])
 
 
 SYS_CLK_FREQ = _memmap_sys_clk()
 VIDEO_TIMINGS = "640x480@60Hz"
-VIDEO_FORMAT = "rgb565"
+VRAM_REGION_SIZE = 0x20000      # 64 KiB VRAM window + 64 KiB palette window (hw/indexed_video.py)
 CSR_KEYS = {  # memmap csr name -> (kind, csr.json name)
     "uart": ("base", "uart"),
     "timer0": ("base", "timer0"),
     "ctrl_scratch": ("reg", "ctrl_scratch"),
-    "video_framebuffer": ("base", "video_framebuffer"),
+    "video": ("base", "video"),
     "input": ("base", "input"),
 }
 
@@ -50,7 +50,7 @@ def load_memmap():
     return {
         "main_ram_base": int(data["main_ram"]["base"], 0),
         "main_ram_size": int(data["main_ram"]["size"], 0),
-        "fb_base": int(data["fb_base"], 0),
+        "vram_base": int(data["vram_base"], 0),
     }
 
 
@@ -75,6 +75,19 @@ def sync_memmap(csr_json_path):
     import subprocess
     subprocess.check_call([sys.executable, os.path.join(ROOT, "tools", "gen_memmap.py"), "--csr-json", csr_json_path])
     print("[soc] memmap.json csr <-", csr_json_path)
+
+
+def add_indexed_video(soc, phy, timings, clock_domain, memmap, sim=False):
+    """Add hw/indexed_video.py to a SoC (sim and board): VRAM/palette bus slave (uncached region), CSRs, PHY connection."""
+    from litex.soc.integration.soc import SoCRegion
+    from indexed_video import IndexedVideo
+    video_module = IndexedVideo(timings=timings, clock_domain=clock_domain)
+    if sim:   # Verilator model of the altsyncram megafunction used for the VRAM (Quartus provides the real one)
+        soc.platform.add_source(os.path.join(ROOT, "sim", "litex", "rtl", "altsyncram_sim.v"))
+    soc.add_module(name="video", module=video_module)
+    soc.bus.add_slave("vram", video_module.bus, SoCRegion(origin=memmap["vram_base"], size=VRAM_REGION_SIZE, cached=False))
+    soc.comb += video_module.source.connect(phy.sink)
+    return video_module
 
 
 def add_board_input(soc, sim=False):
@@ -234,7 +247,7 @@ def run_board(args):
             self.cd_sys_ps = ClockDomain()
             self.cd_vga = ClockDomain()
             clk50 = platform.request("clk50")
-            # PLL "sys_pll": sys + SDRAM clock, exactly 50 MHz (margin=0).  The VCO values LiteX prints are
+            # PLL "sys_pll": sys + SDRAM clock, exactly sys_clk (margin=0).  The VCO values LiteX prints are
             # nominal (ALTPLL takes only the M/C ratio); Quartus chooses its own VCO: 600 MHz, K=2.
             self.pll = pll = NamedMax10PLL("sys_pll", speedgrade="-7")
             self.comb += pll.reset.eq(self.rst)
@@ -252,8 +265,8 @@ def run_board(args):
             # Same as litex-boards: the SoC reset only drives the PLL reset synchronizers (async).
             platform.toolchain.additional_sdc_commands.append(
                 "set_false_path -from [get_clocks {*sys_pll|*clk[0]}] -to [get_clocks {clk50}]")
-            # sys (50 MHz) and vga (25.2 MHz) are unrelated: the only crossings are the framebuffer
-            # async FIFO (gray-code pointers + MultiReg) and the video timing CSR registers.
+            # sys (sys_clk_hz) and vga (25.2 MHz) are unrelated: the only crossings are the VRAM / palette dual-clock RAM
+            # ports (hw/indexed_video.py), the vblank bit (MultiReg) and the video timing CSR registers.
             platform.toolchain.additional_sdc_commands.append(
                 "set_clock_groups -asynchronous -group {*vga_pll|*clk[0]} "
                 "-group {clk50 *sys_pll|*clk[0] *sys_pll|*clk[1]}")
@@ -303,7 +316,7 @@ def run_board(args):
 
     class DoomSoC(SoCCore):
         def __init__(self, sys_clk_freq=SYS_CLK_FREQ, sdram_clk_phase=90,
-                     vga_clk_freq=25.2e6, fb_fifo_depth=64 * 1024, **kwargs):
+                     vga_clk_freq=25.2e6, **kwargs):
             platform = terasic_de10lite.Platform()
             # The lab board's dot matrix uses W10, the default serial RX.  Nothing is wired to this UART, so move RX
             # to the free JP1 GPIO[2] (pulled up: an idle line).
@@ -322,8 +335,7 @@ def run_board(args):
                            l2_cache_size=kwargs.get("l2_size", 8192))
             assert self.bus.regions["main_ram"].size == memmap["main_ram_size"], "main_ram size mismatch"
             self.videophy = VideoVGAPHY(platform.request("vga"), clock_domain="vga")
-            self.add_video_framebuffer(phy=self.videophy, timings=VIDEO_TIMINGS, clock_domain="vga",
-                                       format=VIDEO_FORMAT, base=memmap["fb_base"], fifo_depth=fb_fifo_depth)
+            add_indexed_video(self, self.videophy, VIDEO_TIMINGS, "vga", memmap)
             add_board_input(self)
             loader = add_jtag_loader(self)       # firmware / WAD upload over the USB-Blaster (tools/l5_load.ps1)
             self.comb += self.input.load_activity.eq(loader.bus.cyc & loader.bus.stb & loader.bus.we)
@@ -332,8 +344,6 @@ def run_board(args):
                                  description="DE10-Lite DOOM SoC (board)")
     parser.add_target_argument("--sys-clk-freq", default=SYS_CLK_FREQ, type=float)
     parser.add_target_argument("--sdram-clk-phase", default=90, type=float)
-    parser.add_target_argument("--fb-fifo-depth", default=64 * 1024, type=int,
-                               help="Framebuffer FIFO depth in bytes.")
     parser.add_target_argument("--export-dir", default=os.path.join(ROOT, "build", "l4", "gateware"),
                                help="Copy a self-contained Quartus project (relative paths, .qpf) here.")
     parser.add_target_argument("--compile", action="store_true",
@@ -343,7 +353,7 @@ def run_board(args):
     soc_kwargs = parser.soc_argdict
     soc_kwargs["timer_uptime"] = True
     soc = DoomSoC(sys_clk_freq=options.sys_clk_freq, sdram_clk_phase=options.sdram_clk_phase,
-                  fb_fifo_depth=options.fb_fifo_depth, **soc_kwargs)
+                  **soc_kwargs)
     builder_kwargs = parser.builder_argdict
     if not options.compile:
         builder_kwargs["compile_gateware"] = False

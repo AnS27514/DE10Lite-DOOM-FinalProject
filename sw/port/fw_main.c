@@ -1,6 +1,6 @@
 /* fw_main.c - L2 rv32im bare-metal back end for doomgeneric (replaces pc_main.c).
  *
- * Shares de10_video.c, de10_time.h and keymap.h with the PC build.
+ * Shares de10_time.h and keymap.h with the PC build; video: i_video_de10.c (indexed VRAM, replaces upstream i_video.c).
  * Build flags: -DCMAP256 -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 [-DDE10_DETERMINISTIC=1]
  *   -DFW_ARGS=',"-timedemo","demo1"'  extra DOOM arguments (compile-time; each preceded by a comma)
  *   -Wl,--wrap=I_Error                the timedemo "error" exit becomes exit status 0
@@ -16,8 +16,8 @@
 #include "i_video.h"
 #include "doomstat.h"
 #include "d_items.h"
-#include "de10_video.h"
 #include "de10_time.h"
+#include "de10_video.h"
 #include "keymap.h"
 #include "de10_input.h"
 #include "../fw/de10_fw.h"
@@ -31,7 +31,6 @@ extern int gametic;
 static uint32_t g_frames_drawn;               /* DG_DrawFrame calls completed */
 static de10_clock_t g_fixed_clock;           /* shared deterministic clock formula */
 static uint32_t g_sleeps_without_frame;               /* consecutive sleeps without a frame (hang guard) */
-static uint8_t  g_palette[768];
 
 #define FRAME_INFO ((volatile uint32_t *)(uintptr_t)DE10_FW_FRAME_INFO_ADDR)
 
@@ -86,22 +85,10 @@ int DG_GetKey(int *pressed, unsigned char *key)
 
 /* ---- video ----------------------------------------------------------------------- */
 
-/* LiteDRAM has an 8 KiB write-back L2; the VexRiscv D$ is write-through.  Reading a >= 16 KiB region that
- * does not overlap the framebuffer, one word per 32 B (= D$ line, every fill reads whole L2 lines), evicts
- * every L2 line so the framebuffer reaches SDRAM.  Region: l2_flush_base/size from memmap.h (reserved, read-only,
- * outside the heap). */
-#define FLUSH_L2_BYTES  ((uint32_t)L2_FLUSH_SIZE)
-#define FLUSH_L2_BASE   ((uintptr_t)L2_FLUSH_BASE)
-
-static uint32_t g_flush_sink;
-static void flush_l2_cache(void)
-{
-    const volatile uint32_t *p = (const volatile uint32_t *)FLUSH_L2_BASE;
-    uint32_t acc = 0;
-    uint32_t i;
-    for (i = 0; i < FLUSH_L2_BYTES / 4u; i += 8u) acc += p[i];
-    g_flush_sink = acc;
-}
+/* The picture is the 8-bit index buffer itself (VRAM or, in COPY mode, the SDRAM buffer copied to VRAM by
+ * I_FinishUpdate in i_video_de10.c) plus the hardware palette written by I_SetPalette.  No RGB565 conversion and no
+ * L2 flush are needed any more (the former flush_l2_cache() pushed the write-back L2 out to SDRAM for the VGA DMA). */
+extern uint8_t de10_palette_rgb[768];
 
 /* ---- LED dot matrices: left = health, right = ammo of the weapon in hand ------------- */
 
@@ -145,13 +132,11 @@ void DG_DrawFrame(void)
     de10_clock_on_frame(&g_fixed_clock);
     g_sleeps_without_frame = 0;
 
-    de10_palette_from_doom(colors, g_palette);
     FRAME_INFO[0] = DE10_FW_FRAME_INFO_MAGIC;
-    FRAME_INFO[1] = (uint32_t)(uintptr_t)DG_ScreenBuffer;
-    FRAME_INFO[2] = (uint32_t)(uintptr_t)g_palette;
+    FRAME_INFO[1] = (uint32_t)(uintptr_t)I_VideoBuffer;
+    FRAME_INFO[2] = (uint32_t)(uintptr_t)de10_palette_rgb;
     FRAME_INFO[3] = (uint32_t)gametic;
-    de10_video_render((const uint8_t *)DG_ScreenBuffer, g_palette, (uint16_t *)(uintptr_t)FB_BASE);
-    flush_l2_cache();                       /* push the write-back L2 out to SDRAM before the marker */
+    __asm__ volatile ("" ::: "memory");        /* all VRAM stores precede the marker */
     REG32(CSR_CTRL_SCRATCH) = g_frames_drawn;          /* frame boundary marker */
     update_status_matrices();
     de10_input_frame();                         /* one ADXL345 read per frame (after the marker: not in the frame cost) */

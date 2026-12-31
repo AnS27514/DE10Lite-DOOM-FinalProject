@@ -5,13 +5,13 @@ testbench 是只在模擬裡跑的 Verilog。它扮演模組外面的世界：�
 
 ## 怎麼跑
 
-JTAG 載入器是用 Python 寫的，要先轉成 Verilog（在 WSL，啟用 LiteX 環境後）：
+`jtag_loader` 和 `indexed_video` 是用 Python 寫的，要先轉成 Verilog（在 WSL，啟用 LiteX 環境後）：
 
 ```bash
 python3 tools/gen_tb_verilog.py
 ```
 
-接著在 Windows PowerShell 跑全部 testbench，約 1 分鐘：
+接著在 Windows PowerShell 跑全部 testbench，約 1 分半：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\test_verilog.ps1
@@ -24,6 +24,8 @@ ModelSim 不在預設位置時，加上 `-ModelSimBin <你的 win32aloem 資料�
 
 | testbench | 被測模組 | 檢查內容 | 負責 |
 |---|---|---|---|
+| `video_scanout_tb` | 畫面掃出 | 寫滿整張畫面後錄一張，307,200 個像素逐一比對（放大 2 倍、上下黑邊）；每條線與每張的時脈數、同步脈衝寬度、vblank、幀計數 | 2 號 |
+| `video_cpu_tb` | 畫面的 CPU 端 | 寫入再讀回、只改一個像素、最後一個位址、寫調色盤不會改到畫面、超出範圍的寫入被忽略 | 3 號 |
 | `jtag_loader_tb` | JTAG 載入器 | 寫 4 個字到記憶體再讀回、字數與 CRC32、三種錯誤旗標（沒要就讀、匯流排錯誤、佇列滿） | 6 號 |
 | `hex_status_display_tb` | 七段顯示器 | 四種顯示、自動偵測載入中、重置 | 7 號 |
 | `dot_matrix_scan_tb` | 點矩陣掃描 | 連續兩張畫面逐週期比對列與行的輸出、換列時的空白、掃到一半重置 | 7 號 |
@@ -48,7 +50,7 @@ ModelSim 不在預設位置時，加上 `-ModelSimBin <你的 win32aloem 資料�
 
 ```tcl
 cd $env(TEMP)/de10_tb
-vsim work.jtag_loader_tb
+vsim -L altera_mf_ver work.jtag_loader_tb
 add wave sim:/jtag_loader_tb/*
 onfinish stop
 run -all
