@@ -24,7 +24,8 @@ expect_clocks "sdram clock (clk[1])"     {*sys_pll|*clk[1]}   1
 expect_clocks "vga clock"                {*vga_pll|*clk[0]}   1
 expect_clocks "clk50"                    {clk50}              1
 expect_clocks "sdram_clk_pin"            {sdram_clk_pin}      1
-expect_clocks "all clocks (no strays)"   {*}                  5
+expect_clocks "JTAG TCK (loader)"        {altera_reserved_tck} 1
+expect_clocks "all clocks (no strays)"   {*}                  6
 if {$check_fail} {
     delete_timing_netlist
     project_close

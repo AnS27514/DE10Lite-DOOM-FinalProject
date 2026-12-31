@@ -1,7 +1,8 @@
 /* syscalls.c - newlib stubs for the bare-metal DOOM firmware.
  *   _sbrk   : HEAP_BASE .. HEAP_END (new memory is zeroed on first use)
  *   files   : read-only "doom1.wad" from WAD_BASE (word 0 = length, content from WAD_BASE+4)
- *   _write  : fd 1/2 -> UART CSR
+ *   _write  : fd 1/2 -> UART CSR, plus a copy in SDRAM above the framebuffer (LOG_BASE: word 0 = length, then
+ *             text) that the host can read over JTAG when no UART adapter is wired up
  * Busy-wait loops here never call DG_SleepMs (the clock in de10_time.h only moves with frames/sleeps from DOOM).
  */
 #include <errno.h>
@@ -41,6 +42,17 @@ static void uart_putc(char c)
 {
     while (REG32(CSR_UART_TXFULL)) { }
     REG32(CSR_UART_RXTX) = (uint8_t)c;
+}
+
+#define LOG_BASE (WAD_BASE + WAD_MAX + 0x100000u)   /* 0x43900000: the framebuffer ends below 0x438A0000 */
+#define LOG_MAX  0x4000u
+static uint32_t log_len;           /* .bss: restarts at 0 on every boot */
+
+static void log_putc(char c)
+{
+    if (log_len >= LOG_MAX) return;
+    *(volatile char *)(uintptr_t)(LOG_BASE + 4u + log_len) = c;
+    *(volatile uint32_t *)(uintptr_t)LOG_BASE = ++log_len;
 }
 
 /* ---- WAD file ---- */
@@ -100,7 +112,7 @@ int _write(int fd, const char *buf, int n)
 {
     int i;
     if (fd != 1 && fd != 2) { errno = EBADF; return -1; }
-    for (i = 0; i < n; i++) uart_putc(buf[i]);
+    for (i = 0; i < n; i++) { log_putc(buf[i]); uart_putc(buf[i]); }
     return n;
 }
 

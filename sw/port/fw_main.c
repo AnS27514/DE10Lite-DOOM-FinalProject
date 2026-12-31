@@ -14,9 +14,12 @@
 
 #include "doomgeneric.h"
 #include "i_video.h"
+#include "doomstat.h"
+#include "d_items.h"
 #include "de10_video.h"
 #include "de10_time.h"
 #include "keymap.h"
+#include "de10_input.h"
 #include "../fw/de10_fw.h"
 
 #ifndef FW_ARGS
@@ -49,7 +52,7 @@ uint32_t DG_GetTicksMs(void)
 #if defined(DE10_DETERMINISTIC) && DE10_DETERMINISTIC
     return de10_clock_ms(&g_fixed_clock);
 #else
-    return (uint32_t)(read_uptime_cycles() / (DE10_SYS_CLK_HZ / 1000u));
+    return de10_cycles_to_ms(read_uptime_cycles(), DE10_SYS_CLK_HZ);
 #endif
 }
 
@@ -69,9 +72,17 @@ void DG_SleepMs(uint32_t ms)
 #endif
 }
 
-void DG_Init(void) {}
+void DG_Init(void)
+{
+    int ok = de10_input_init(DG_GetTicksMs());
+    printf("input: ADXL345 %s\n", ok ? "found (tilt enabled)" : "absent (KEY/SW only)");
+}
 void DG_SetWindowTitle(const char *title) { (void)title; }
-int DG_GetKey(int *pressed, unsigned char *key) { (void)pressed; (void)key; return 0; }
+int DG_GetKey(int *pressed, unsigned char *key)
+{
+    de10_input_poll(DG_GetTicksMs());
+    return de10_input_get_key(pressed, key);
+}
 
 /* ---- video ----------------------------------------------------------------------- */
 
@@ -92,6 +103,42 @@ static void flush_l2_cache(void)
     g_flush_sink = acc;
 }
 
+/* ---- LED dot matrices: left = health, right = ammo of the weapon in hand ------------- */
+
+/* Up to 499 on 8x8 (health reaches 200, bullets 400 with the backpack).  Bit 7 of a row byte is the left column, row 7
+ * the top.  Rows 5..1 show the last two digits in a 3x5 font; the top row shows the hundreds as one dot each, and from
+ * 100 on the tens digit is kept even when it is 0 (105 = one dot + "05"). */
+static void show_number_on_matrix(uintptr_t rows_0_3_reg, uintptr_t rows_4_7_reg, int value)
+{
+    static const uint16_t digit_glyphs[10] = {       /* 15 bits, top row in bits 14..12 */
+        0x7B6F, 0x2C97, 0x73E7, 0x73CF, 0x5BC9, 0x79CF, 0x79EF, 0x7249, 0x7BEF, 0x7BCF
+    };
+    uint8_t rows[8] = { 0 };
+    int y;
+    if (value >= 0) {
+        int hundreds, last_two_digits;
+        if (value > 499) value = 499;
+        hundreds = value / 100;
+        last_two_digits = value % 100;
+        rows[7] = (uint8_t)(0xAAu & (0xFF00u >> (2 * hundreds)));
+        for (y = 0; y < 5; y++) {
+            unsigned shift = 12u - 3u * (unsigned)y;
+            if (value >= 10) rows[5 - y] |= (uint8_t)(((digit_glyphs[last_two_digits / 10] >> shift) & 7u) << 5);
+            rows[5 - y] |= (uint8_t)(((digit_glyphs[last_two_digits % 10] >> shift) & 7u) << 1);
+        }
+    }
+    REG32(rows_0_3_reg) = (uint32_t)rows[0] | (uint32_t)rows[1] << 8 | (uint32_t)rows[2] << 16 | (uint32_t)rows[3] << 24;
+    REG32(rows_4_7_reg) = (uint32_t)rows[4] | (uint32_t)rows[5] << 8 | (uint32_t)rows[6] << 16 | (uint32_t)rows[7] << 24;
+}
+
+static void update_status_matrices(void)
+{
+    const player_t *player = &players[consoleplayer];
+    ammotype_t ammo_type = weaponinfo[player->readyweapon].ammo;
+    show_number_on_matrix(CSR_INPUT_MATRIX1_ROWS_0_3, CSR_INPUT_MATRIX1_ROWS_4_7, player->health);
+    show_number_on_matrix(CSR_INPUT_MATRIX0_ROWS_0_3, CSR_INPUT_MATRIX0_ROWS_4_7, ammo_type < NUMAMMO ? player->ammo[ammo_type] : -1);
+}
+
 void DG_DrawFrame(void)
 {
     g_frames_drawn++;
@@ -106,6 +153,8 @@ void DG_DrawFrame(void)
     de10_video_render((const uint8_t *)DG_ScreenBuffer, g_palette, (uint16_t *)(uintptr_t)FB_BASE);
     flush_l2_cache();                       /* push the write-back L2 out to SDRAM before the marker */
     REG32(CSR_CTRL_SCRATCH) = g_frames_drawn;          /* frame boundary marker */
+    update_status_matrices();
+    de10_input_frame();                         /* one ADXL345 read per frame (after the marker: not in the frame cost) */
 }
 
 /* ---- timedemo exit ------------------------------------------------------------------ */
@@ -132,6 +181,7 @@ int main(void)
 {
     static char *doom_argv[] = { "doom", "-iwad", "doom1.wad" FW_ARGS, NULL };
     int doom_argc = (int)(sizeof doom_argv / sizeof doom_argv[0]) - 1;
+    REG32(CSR_INPUT_HEX_STATUS) = DE10_STATUS_RUNNING;
     doomgeneric_Create(doom_argc, doom_argv);
     for (;;) doomgeneric_Tick();
     return 0;

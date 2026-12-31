@@ -12,7 +12,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, os.path.join(ROOT, "hw"))
 
 from soc import (CPU_TYPE, CPU_VARIANT, SDRAM_MODULE, SYS_CLK_FREQ, VIDEO_FORMAT,  # noqa: E402
-                 load_memmap, sync_memmap)
+                 load_memmap, sync_memmap, add_board_input)
 
 
 def run_sim(args):
@@ -67,6 +67,15 @@ def run_sim(args):
         return orig_fb(self, **kw)
 
     litex_sim.SimSoC.add_video_framebuffer = add_fb
+
+    # 2b) Board inputs: KEY/SW driver + ADXL345 models inside the SoC (no pads), CSR module "input".
+    orig_simsoc_init = litex_sim.SimSoC.__init__
+
+    def simsoc_init(self, *a, **kw):
+        orig_simsoc_init(self, *a, **kw)
+        add_board_input(self, sim=True)
+
+    litex_sim.SimSoC.__init__ = simsoc_init
 
     # 3) After generation, write csr addresses back to memmap.json (once per build).
     orig_build = litex_sim.Builder.build

@@ -10,18 +10,29 @@ CPU variant, SDRAM module and framebuffer parameters:
   SDRAM        IS42S16320 (64 MiB, 16-bit SDR), main_ram at 0x40000000
   timer0       uptime enabled
   video        640x480@60 framebuffer, RGB565, base = fb_base
+  board        KEY/SW/tilt/keypad, dot matrices, seven-segment status (hw/board_input.py)
+  loader       firmware / WAD upload over the USB-Blaster (hw/jtag_loader.py, sw/bios/jtagboot.c)
 """
 import json
 import os
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MEMMAP = os.path.join(ROOT, "config", "memmap.json")
 
 CPU_TYPE = "vexriscv"
 CPU_VARIANT = "standard"
 SDRAM_MODULE = "IS42S16320"
-SYS_CLK_FREQ = 50e6
+
+
+def _memmap_sys_clk():
+    """sys_clk in Hz: config/memmap.json "sys_clk_hz" is the single definition (firmware and L3/L4 read it)."""
+    with open(MEMMAP, encoding="utf-8") as f:
+        return float(json.load(f)["sys_clk_hz"])
+
+
+SYS_CLK_FREQ = _memmap_sys_clk()
 VIDEO_TIMINGS = "640x480@60Hz"
 VIDEO_FORMAT = "rgb565"
 CSR_KEYS = {  # memmap csr name -> (kind, csr.json name)
@@ -29,6 +40,7 @@ CSR_KEYS = {  # memmap csr name -> (kind, csr.json name)
     "timer0": ("base", "timer0"),
     "ctrl_scratch": ("reg", "ctrl_scratch"),
     "video_framebuffer": ("base", "video_framebuffer"),
+    "input": ("base", "input"),
 }
 
 
@@ -61,8 +73,74 @@ def sync_memmap(csr_json_path):
         json.dump(data, f, indent=2)
         f.write("\n")
     import subprocess
-    subprocess.check_call([sys.executable, os.path.join(ROOT, "tools", "gen_memmap.py")])
+    subprocess.check_call([sys.executable, os.path.join(ROOT, "tools", "gen_memmap.py"), "--csr-json", csr_json_path])
     print("[soc] memmap.json csr <-", csr_json_path)
+
+
+def add_board_input(soc, sim=False):
+    """Add hw/board_input.py (CSR module "input").  Board: KEY/SW/LEDR/GSENSOR pads.  Sim: models from sim/litex/models."""
+    from migen import Instance, ClockSignal, Cat
+    from board_input import BoardInput
+    inputs = BoardInput()
+    soc.add_module(name="input", module=inputs)
+    for source in ("hex_status_display.v", "dot_matrix_scan.v", "pin_synchronizer.v"):
+        soc.platform.add_source(os.path.join(ROOT, "hw", "verilog", source))
+    if not sim:
+        from litex.build.generic_platform import Subsignal, Pins, IOStandard, Misc
+        platform = soc.platform
+        platform.add_extension([("gsensor", 0,
+                          Subsignal("cs_n", Pins("AB16")), Subsignal("sclk", Pins("AB15")),
+                          Subsignal("sdi", Pins("V11")), Subsignal("sdo", Pins("V12")),
+                          Subsignal("int", Pins("Y14 Y13")),
+                          IOStandard("3.3-V LVTTL")),
+            # external lab board; pin lists are bit 0 first
+            ("keypad", 0,
+             Subsignal("row", Pins("AB2 AB3 AA5 AA6")),
+             Subsignal("col", Pins("Y5 Y4 Y3 AA2"), Misc("WEAK_PULL_UP_RESISTOR ON")),
+             IOStandard("3.3-V LVTTL")),
+            ("dotmatrix", 0,
+             Subsignal("row", Pins("AA8 AA10 W10 Y8 V7 W9 V8 W7")),
+             Subsignal("col0", Pins("AB13 AA14 W5 Y11 W6 AB12 W12 W13")),
+             Subsignal("col1", Pins("AB10 AA15 V5 Y7 W8 AA9 AB11 W11")),
+             IOStandard("3.3-V LVTTL"))])
+        keypad_pads = platform.request("keypad")
+        matrix_pads = platform.request("dotmatrix")
+        soc.comb += [
+            keypad_pads.row.eq(inputs.pin_keypad_rows), inputs.pin_keypad_cols.eq(keypad_pads.col),
+            matrix_pads.row.eq(inputs.pin_matrix_rows), matrix_pads.col0.eq(inputs.pin_matrix0_cols), matrix_pads.col1.eq(inputs.pin_matrix1_cols),
+        ]
+        key_pads = [platform.request("user_btn", i) for i in range(2)]
+        switch_pads = [platform.request("user_sw", i) for i in range(10)]
+        led_pads = [platform.request("user_led", i) for i in range(10)]
+        gsensor_pads = platform.request("gsensor")
+        hex_pads = [platform.request("seven_seg", i) for i in range(6)]
+        soc.comb += Cat(*hex_pads).eq(inputs.pin_hex)
+        soc.comb += [
+            inputs.pin_keys.eq(Cat(*key_pads)), inputs.pin_switches.eq(Cat(*switch_pads)),
+            Cat(*led_pads).eq(inputs.pin_leds),
+            gsensor_pads.cs_n.eq(inputs.pin_gsensor_cs_n), gsensor_pads.sclk.eq(inputs.pin_gsensor_sclk), gsensor_pads.sdi.eq(inputs.pin_gsensor_sdi),
+            inputs.pin_gsensor_sdo.eq(gsensor_pads.sdo), inputs.pin_gsensor_int.eq(gsensor_pads.int),
+        ]
+        platform.toolchain.additional_sdc_commands += [   # human-speed / ~1 MHz bit-banged signals: no timing relationship
+            "set_false_path -from [get_ports {user_btn* user_sw* gsensor_sdo* gsensor_int*}]",
+            "set_false_path -to [get_ports {user_led* gsensor_cs_n* gsensor_sclk* gsensor_sdi*}]",
+            "set_false_path -from [get_ports {keypad_col*}]",
+            "set_false_path -to [get_ports {keypad_row* dotmatrix_*}]",
+            "set_false_path -to [get_ports {seven_seg*}]",
+        ]
+    else:
+        models_dir = os.path.join(ROOT, "sim", "litex", "models")
+        soc.platform.add_source(os.path.join(models_dir, "adxl345.v"))
+        soc.platform.add_source(os.path.join(models_dir, "sim_inputs.v"))
+        soc.comb += inputs.pin_keypad_cols.eq(0b1111)     # no keypad in simulation
+        soc.specials += [
+            Instance("adxl345", p_FILE=os.environ.get("DE10_SIM_ADXL_FILE", ""),
+                     i_clk=ClockSignal("sys"), i_cs_n=inputs.pin_gsensor_cs_n, i_sclk=inputs.pin_gsensor_sclk, i_sdi=inputs.pin_gsensor_sdi,
+                     o_sdo=inputs.pin_gsensor_sdo, o_int1=inputs.pin_gsensor_int[0], o_int2=inputs.pin_gsensor_int[1]),
+            Instance("sim_inputs", p_FILE=os.environ.get("DE10_SIM_INPUT_FILE", ""),
+                     i_clk=ClockSignal("sys"), o_keys=inputs.pin_keys, o_sw=inputs.pin_switches),
+        ]
+    return inputs
 
 
 # --------------------------------------------------------------------------------------------
@@ -133,6 +211,7 @@ def run_board(args):
     from litex.soc.integration.builder import Builder
     from litedram.modules import IS42S16320
     from litedram.phy import GENSDRPHY
+    from jtag_loader import add_jtag_loader
     from litex_boards.platforms import terasic_de10lite
 
     class NamedMax10PLL(Max10PLL):
@@ -226,6 +305,13 @@ def run_board(args):
         def __init__(self, sys_clk_freq=SYS_CLK_FREQ, sdram_clk_phase=90,
                      vga_clk_freq=25.2e6, fb_fifo_depth=64 * 1024, **kwargs):
             platform = terasic_de10lite.Platform()
+            # The lab board's dot matrix uses W10, the default serial RX.  Nothing is wired to this UART, so move RX
+            # to the free JP1 GPIO[2] (pulled up: an idle line).
+            from litex.build.generic_platform import Subsignal, Pins, IOStandard, Misc
+            available = platform.constraint_manager.available
+            available[[r[0] for r in available].index("serial")] = ("serial", 0,
+                Subsignal("tx", Pins("V10"), IOStandard("3.3-V LVTTL")),
+                Subsignal("rx", Pins("V9"), IOStandard("3.3-V LVTTL"), Misc("WEAK_PULL_UP_RESISTOR ON")))
             self.crg = ClockResetGenerator(platform, sys_clk_freq, sdram_clk_phase, vga_clk_freq)
             kwargs.setdefault("cpu_type", CPU_TYPE)
             kwargs.setdefault("cpu_variant", CPU_VARIANT)
@@ -238,6 +324,9 @@ def run_board(args):
             self.videophy = VideoVGAPHY(platform.request("vga"), clock_domain="vga")
             self.add_video_framebuffer(phy=self.videophy, timings=VIDEO_TIMINGS, clock_domain="vga",
                                        format=VIDEO_FORMAT, base=memmap["fb_base"], fifo_depth=fb_fifo_depth)
+            add_board_input(self)
+            loader = add_jtag_loader(self)       # firmware / WAD upload over the USB-Blaster (tools/l5_load.ps1)
+            self.comb += self.input.load_activity.eq(loader.bus.cyc & loader.bus.stb & loader.bus.we)
 
     parser = LiteXArgumentParser(platform=terasic_de10lite.Platform,
                                  description="DE10-Lite DOOM SoC (board)")
@@ -259,6 +348,7 @@ def run_board(args):
     if not options.compile:
         builder_kwargs["compile_gateware"] = False
     builder = Builder(soc, **builder_kwargs)
+    builder.add_software_package("bios", os.path.join(ROOT, "sw", "bios"))   # LiteX BIOS + "jtag" boot method
     toolchain_kwargs = parser.toolchain_argdict
     if not options.compile:
         toolchain_kwargs["run"] = False

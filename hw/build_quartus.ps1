@@ -51,33 +51,36 @@ if (-not $SkipGen) {
 # 2.-4. compile on an ASCII drive letter --------------------------------------------------------
 $used = (Get-PSDrive -PSProvider FileSystem).Name
 $letter = ("Z", "Y", "X", "W", "V", "U", "T", "S" | Where-Object { $used -notcontains $_ })[0]
-cmd /c "subst ${letter}: `"$Proj`"" | Out-Null
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path "${letter}:\$Name.qpf")) {
-    Write-Host "[l4] subst ${letter}: failed or ${letter}:\$Name.qpf not visible"
+# Map the parent (build\l4), not the project itself: with the project at a drive root Quartus loses the path of
+# the SLD debug fabric sources (JTAG loader) and synthesis fails with "file /sld_hub.vhd is missing".
+$dir = "${letter}:\" + (Split-Path -Leaf $Proj)
+cmd /c "subst ${letter}: `"$(Split-Path -Parent $Proj)`"" | Out-Null
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$dir\$Name.qpf")) {
+    Write-Host "[l4] subst ${letter}: failed or $dir\$Name.qpf not visible"
     cmd /c "subst ${letter}: /d" 2>&1 | Out-Null
     exit 4
 }
 $exit = 0
 try {
-    Push-Location "${letter}:\"
+    Push-Location $dir
     $sh = Join-Path $Quartus "quartus_sh.exe"
     $sta = Join-Path $Quartus "quartus_sta.exe"
     Write-Host "[l4] quartus_sh --flow compile $Name  ($(Get-Date -Format HH:mm:ss))"
     $t0 = Get-Date
     $rc = Invoke-Logged "`"$sh`" --flow compile $Name" (Join-Path $LogDir "quartus_compile.log")
     Write-Host ("[l4] compile rc={0}  {1:N1} min" -f $rc, ((Get-Date) - $t0).TotalMinutes)
-    $out = "${letter}:\output_files"
+    $out = "$dir\output_files"
     if ($rc -ne 0) { $exit = 2 }
     else {
         $sof = Get-ChildItem "$out\*.sof" -ErrorAction SilentlyContinue
         if (-not $sof -or ($sof | Where-Object { $_.Name -like "*time_limited*" })) { $exit = 3 }
         else {
-            Write-Host "[l4] sof: $($sof.FullName -replace ('^' + $letter + ':'), $Proj)  ($($sof.Length) bytes)"
+            Write-Host "[l4] sof: $($sof.FullName.Replace($dir, $Proj))  ($($sof.Length) bytes)"
             # quartus_sta cannot load a script from a non-ASCII path: run a copy from the ASCII drive.
-            Copy-Item (Join-Path $Root "hw\quartus_report.tcl") "${letter}:\_quartus_report.tcl" -Force
+            Copy-Item (Join-Path $Root "hw\quartus_report.tcl") "$dir\_quartus_report.tcl" -Force
             $rcSta = Invoke-Logged "`"$sta`" -t _quartus_report.tcl $Name" (Join-Path $LogDir "sta_extra.log")
             if ($rcSta -ne 0) { Write-Host "[l4] SDC check / extra STA failed (rc=$rcSta), see sta_extra.log"; $exit = 5 }
-            Remove-Item "${letter}:\_quartus_report.tcl" -ErrorAction SilentlyContinue
+            Remove-Item "$dir\_quartus_report.tcl" -ErrorAction SilentlyContinue
         }
     }
     if (Test-Path $out) {

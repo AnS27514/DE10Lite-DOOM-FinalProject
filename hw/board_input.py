@@ -4,6 +4,8 @@ CSR interface (docs/reference/de10lite-io.md section 3); the module is registere
 input_keys / input_switches / input_leds / input_gsensor_out / input_gsensor_in / input_hex_status.  Same module for the board and the L3 simulation:
 only the signals differ (board: platform pads; sim: hw/soc.py connects sim/litex/models/sim_inputs.v and adxl345.v).
 
+Pin inputs go through hw/verilog/pin_synchronizer.v (two flip-flops) before the CPU reads them.
+
   input_keys      RO [1:0]  KEY1,KEY0 pin level (0 = pressed), two-flop synchronised
   input_switches  RO [9:0]  SW9..SW0 pin level (1 = up), two-flop synchronised
   input_leds      RW [9:0]  LEDR, reset 0
@@ -14,14 +16,13 @@ External lab board (4x4 keypad, two 8x8 LED dot matrices sharing the row lines):
   input_keypad_rows   RW [3:0]  keypad row drive, reset 0xF (software scans by pulling one row low)
   input_keypad_cols   RO [3:0]  keypad column pin level (0 = the key in a driven row is pressed), two-flop synchronised
   input_matrix0_rows_0_3 / _4_7, input_matrix1_rows_0_3 / _4_7  RW 32 bit: one byte per row, bit = column, 1 = lit.
-                            Gateware scans the rows (~1 kHz per picture); row outputs active low, columns active high.
+                            hw/verilog/dot_matrix_scan.v scans the rows (~1 kHz per picture); row outputs active low, columns active high.
 
 Seven-segment displays HEX5..HEX0 show the system status as a word (hw/verilog/hex_status_display.v):
   input_hex_status    RW [1:0]  0 ready (reset), 1 loading, 2 running, 3 error.  Gateware also shows "loading" when
                             load_activity is seen while the value is 0.
 """
-from migen import Signal, Cat, Mux, Instance, ClockSignal, ResetSignal
-from migen.genlib.cdc import MultiReg
+from migen import Signal, Cat, Instance, ClockSignal, ResetSignal
 from litex.gen import LiteXModule
 from litex.soc.interconnect.csr import CSRStatus, CSRStorage
 
@@ -64,38 +65,27 @@ class BoardInput(LiteXModule):
             i_clk=ClockSignal("sys"), i_rst=ResetSignal("sys"), i_status=self.hex_status.storage,
             i_status_write=self.hex_status.re, i_load_activity=self.load_activity, o_segments=self.pin_hex)
 
-        # Dot-matrix row scan: 2^13 sys cycles per row; columns blank for the first 64 cycles (no ghosting).
-        scan_counter = Signal(16)
-        scan_row = scan_counter[13:16]
-        columns_on = Signal()
-        matrix0_pixels = Cat(self.matrix0_rows_0_3.storage, self.matrix0_rows_4_7.storage)
-        matrix1_pixels = Cat(self.matrix1_rows_0_3.storage, self.matrix1_rows_4_7.storage)
-        self.sync += [
-            scan_counter.eq(scan_counter + 1),
-            self.pin_matrix_rows.eq(~(1 << scan_row)),
-            self.pin_matrix0_cols.eq(Mux(columns_on, matrix0_pixels >> Cat(Signal(3), scan_row), 0)),
-            self.pin_matrix1_cols.eq(Mux(columns_on, matrix1_pixels >> Cat(Signal(3), scan_row), 0)),
-        ]
-        self.comb += columns_on.eq(scan_counter[6:13] != 0)
+        # The logic behind the registers is Verilog (hw/verilog/); the registers and the CSR bus stay in LiteX.
+        self.specials += Instance("dot_matrix_scan",
+            i_clk=ClockSignal("sys"), i_rst=ResetSignal("sys"),
+            i_matrix0_pixels=Cat(self.matrix0_rows_0_3.storage, self.matrix0_rows_4_7.storage),
+            i_matrix1_pixels=Cat(self.matrix1_rows_0_3.storage, self.matrix1_rows_4_7.storage),
+            o_rows=self.pin_matrix_rows, o_cols0=self.pin_matrix0_cols, o_cols1=self.pin_matrix1_cols)
 
-        keypad_cols_synced = Signal(4, reset=0b1111)
-        self.specials += MultiReg(self.pin_keypad_cols, keypad_cols_synced, "sys")
-        self.comb += [self.pin_keypad_rows.eq(self.keypad_rows.storage), self.keypad_cols.status.eq(keypad_cols_synced)]
+        self._synchronize(self.pin_keypad_cols, self.keypad_cols.status)
+        self._synchronize(self.pin_keys, self.keys.status)
+        self._synchronize(self.pin_switches, self.switches.status)
+        self._synchronize(Cat(self.pin_gsensor_sdo, self.pin_gsensor_int), self.gsensor_in.status)
 
-        keys_synced = Signal(2, reset=0b11)
-        switches_synced = Signal(10)
-        gsensor_synced = Signal(3)
-        self.specials += [
-            MultiReg(self.pin_keys, keys_synced, "sys"),
-            MultiReg(self.pin_switches, switches_synced, "sys"),
-            MultiReg(Cat(self.pin_gsensor_sdo, self.pin_gsensor_int), gsensor_synced, "sys"),
-        ]
+        # outputs that are a register wired straight to pins
         self.comb += [
-            self.keys.status.eq(keys_synced),
-            self.switches.status.eq(switches_synced),
-            self.gsensor_in.status.eq(gsensor_synced),
+            self.pin_keypad_rows.eq(self.keypad_rows.storage),
             self.pin_leds.eq(self.leds.storage),
             self.pin_gsensor_sclk.eq(self.gsensor_out.storage[0]),
             self.pin_gsensor_cs_n.eq(self.gsensor_out.storage[1]),
             self.pin_gsensor_sdi.eq(self.gsensor_out.storage[2]),
         ]
+
+    def _synchronize(self, pins, synced):
+        self.specials += Instance("pin_synchronizer", p_WIDTH=len(synced),
+            i_clk=ClockSignal("sys"), i_pins=pins, o_synced=synced)
