@@ -1,0 +1,2 @@
+Memtest at 0x40000000 (8.0KiB)...
+Memtest OK
