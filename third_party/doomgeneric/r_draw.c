@@ -100,7 +100,11 @@ int			dccount;
 //  be used. It has also been used with Wolfenstein 3D.
 // 
 void R_DrawColumn (void) 
-{ 
+{
+    // Loop-local copies: a byte store to the screen may alias any global, so without
+    // these the compiler reloads both pointers for every pixel.
+    const byte*		source = dc_source;
+    const lighttable_t*	colormap = dc_colormap; 
     int			count; 
     byte*		dest; 
     fixed_t		frac;
@@ -136,7 +140,7 @@ void R_DrawColumn (void)
     {
 	// Re-map color indices from wall texture column
 	//  using a lighting/special effects LUT.
-	*dest = dc_colormap[dc_source[(frac>>FRACBITS)&127]];
+	*dest = colormap[source[(frac>>FRACBITS)&127]];
 	
 	dest += SCREENWIDTH; 
 	frac += fracstep;
@@ -206,7 +210,11 @@ void R_DrawColumn (void)
 
 
 void R_DrawColumnLow (void) 
-{ 
+{
+    // Loop-local copies: a byte store to the screen may alias any global, so without
+    // these the compiler reloads both pointers for every pixel.
+    const byte*		source = dc_source;
+    const lighttable_t*	colormap = dc_colormap; 
     int			count; 
     byte*		dest; 
     byte*		dest2;
@@ -242,7 +250,7 @@ void R_DrawColumnLow (void)
     do 
     {
 	// Hack. Does not work corretly.
-	*dest2 = *dest = dc_colormap[dc_source[(frac>>FRACBITS)&127]];
+	*dest2 = *dest = colormap[source[(frac>>FRACBITS)&127]];
 	dest += SCREENWIDTH;
 	dest2 += SCREENWIDTH;
 	frac += fracstep; 
@@ -588,7 +596,11 @@ int			dscount;
 //
 // Draws the actual span.
 void R_DrawSpan (void) 
-{ 
+{
+    // Loop-local copies: a byte store to the screen may alias any global, so without
+    // these the compiler reloads both pointers for every pixel.
+    const byte*		source = ds_source;
+    const lighttable_t*	colormap = ds_colormap; 
     unsigned int position, step;
     byte *dest;
     int count;
@@ -631,7 +643,7 @@ void R_DrawSpan (void)
 
 	// Lookup pixel from flat texture tile,
 	//  re-index using light/colormap.
-	*dest++ = ds_colormap[ds_source[spot]];
+	*dest++ = colormap[source[spot]];
 
         position += step;
 
@@ -718,6 +730,10 @@ void R_DrawSpan (void)
 //
 void R_DrawSpanLow (void)
 {
+    // Loop-local copies: a byte store to the screen may alias any global, so without
+    // these the compiler reloads both pointers for every pixel.
+    const byte*		source = ds_source;
+    const lighttable_t*	colormap = ds_colormap;
     unsigned int position, step;
     unsigned int xtemp, ytemp;
     byte *dest;
@@ -758,8 +774,8 @@ void R_DrawSpanLow (void)
 
 	// Lowres/blocky mode does it twice,
 	//  while scale is adjusted appropriately.
-	*dest++ = ds_colormap[ds_source[spot]];
-	*dest++ = ds_colormap[ds_source[spot]];
+	*dest++ = colormap[source[spot]];
+	*dest++ = colormap[source[spot]];
 
 	position += step;
 

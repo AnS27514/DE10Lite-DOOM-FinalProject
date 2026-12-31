@@ -34,6 +34,8 @@ CSR_REGS = {
     "timer0_uptime_latch": ("timer0_uptime_latch", 0),
     "timer0_uptime_cycles_hi": ("timer0_uptime_cycles", 0),
     "timer0_uptime_cycles_lo": ("timer0_uptime_cycles", 1),
+    "video_vblank": ("video_vblank", 0),
+    "video_frame_count": ("video_frame_count", 0),
     "input_keys": ("input_keys", 0),
     "input_switches": ("input_switches", 0),
     "input_leds": ("input_leds", 0),
@@ -73,7 +75,7 @@ def save_memmap(memmap):
 
 def check(memmap, csr_json):
     bad = 0
-    for key in ("uart", "timer0", "video_framebuffer", "input"):
+    for key in ("uart", "timer0", "video", "input"):
         want = csr_json["csr_bases"][key]
         if int(memmap["csr"][key], 0) != want:
             print("mismatch csr.%s: memmap %s vs csr.json 0x%08x" % (key, memmap["csr"][key], want)); bad += 1

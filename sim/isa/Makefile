@@ -3,6 +3,6 @@ ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../..)
 OUT  ?= $(ROOT)/build/l2/rv32sim
 CC   ?= gcc
 
-$(OUT): rv32sim.c $(ROOT)/sw/include/memmap.h $(ROOT)/sw/port/de10_video.h
+$(OUT): rv32sim.c $(ROOT)/sw/include/memmap.h $(ROOT)/sw/port/de10_video.h $(ROOT)/sw/port/de10_video.c $(ROOT)/sw/port/de10_input.h
 	@mkdir -p $(dir $@)
-	$(CC) -O2 -Wall -Wextra -I$(ROOT)/sw/include -I$(ROOT)/sw/port -I$(ROOT)/sw/third_party rv32sim.c -o $@
+	$(CC) -O2 -Wall -Wextra -I$(ROOT)/sw/include -I$(ROOT)/sw/port -I$(ROOT)/sw/third_party rv32sim.c $(ROOT)/sw/port/de10_video.c -o $@

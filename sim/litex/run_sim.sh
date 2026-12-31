@@ -11,6 +11,9 @@
 #               events, cycle counts) and stops the sim L3_STOP_AFTER cycles after frame L3_STOP_FRAME (see soc_l3.py)
 #   --png       with --fb-dump: convert the last dumped frame to this PNG after the run
 #   --fb-dump   latest VGA frame dump (raw RGBA with header; convert with capture_fb.py)
+#   --build     build dir (default ~/build/de10lite_doom/litex_sim; bench.sh uses separate dirs per fidelity)
+#   -- --legacy-fidelity   old L3 model (pixel clock = sys_clk, SDRAM timings at 100 MHz); default: board-like
+#                          (pixel clock = 25.2 MHz, SDRAM timings at sys_clk_hz from config/memmap.json), see sim/litex/soc_sim.py
 # Build dir: ~/build/de10lite_doom/litex_sim   Cores: Verilator -j4, --threads 1.
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
@@ -30,6 +33,7 @@ while [ $# -gt 0 ]; do
     --fb-dump)  FBDUMP="$2"; shift 2;;
     --png)      PNG="$2"; shift 2;;
     --fb-every) FBEVERY="$2"; shift 2;;
+    --build)    BUILD="$2"; shift 2;;
     --clean)    CLEAN=1; shift;;
     --l3)       L3=1; shift;;
     --) shift; EXTRA=("$@"); break;;
@@ -38,7 +42,7 @@ while [ $# -gt 0 ]; do
 done
 [ "$CLEAN" = 1 ] && rm -rf "$BUILD"
 mkdir -p "$BUILD" "$(dirname "$LOG")"
-WLOG="$HOME/build/de10lite_doom/run_sim.console.log"
+WLOG="$BUILD.console.log"
 : > "$WLOG"
 
 # headless capture shim

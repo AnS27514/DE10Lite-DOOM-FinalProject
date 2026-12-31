@@ -9,10 +9,11 @@ Adds to the generated litex_sim SoC (Verilog $display / $finish, printed by Veri
   L3 EXIT <code> cyc=<c>                firmware write of 0xD0E00000|code
   L3 STOP cyc=<c>                       $finish, <L3_STOP_AFTER> sys_clk cycles after frame L3_STOP_FRAME
 Environment (read at generation time): L3_VGA_DMA_OFF=1 keeps the VGA frame DMA in reset (experiment: SDRAM time without
-scan-out contention; the screen stays black), L3_STOP_FRAME (default 5; 0 = never stop), L3_STOP_AFTER (default 1000000).
+scan-out contention; the screen stays black), L3_STOP_FRAME (default 5; 0 = never stop), L3_STOP_AFTER (default 3000000).
 cyc is the sys_clk cycle counter since reset.  The stop delay lets the VGA scan out the finished frame:
-a VGA frame is 800x525 = 420000 pixel clocks (sim pixel clock = sys_clk), so 1e6 cycles guarantees at least one
-complete scan-out that started after the firmware flushed the framebuffer.
+a VGA frame is 800x525 = 420000 pixel clocks = 840000 sys_clk cycles (sim pixel clock = sys_clk/2, like the board; with
+hw/soc.py --legacy-fidelity the pixel clock is sys_clk, 420000 cycles), so 3e6 cycles guarantees at least one
+complete scan-out that started after the firmware flushed the framebuffer (the video module shows a frame at the next vsync).
 """
 import importlib.util
 import os
@@ -38,7 +39,7 @@ def main():
     memmap = soc.load_memmap()
     fw_base = int(__import__("json").load(open(soc.MEMMAP, encoding="utf-8"))["fw_base"], 0)
     stop_frame = int(os.environ.get("L3_STOP_FRAME", "5"))
-    stop_after = int(os.environ.get("L3_STOP_AFTER", "1000000"))
+    stop_after = int(os.environ.get("L3_STOP_AFTER", "3000000"))
 
     import litex.tools.litex_sim as litex_sim
     from litex.gen import Signal, If, Display, Finish
