@@ -232,9 +232,20 @@ proc ld_check_magic {s} {
         fail [format "STATUS magic 0x%08x, expected 0x%08x (loader not in the bitstream, wrong instance, or JTAG bit order)" [dict get $s magic] $MAGIC]
     }
 }
+# Words that arrived too late for an earlier READ stay in the read FIFO (64 deep) and would shift everything after them.
+# Shift out more than the FIFO holds, then clear the underrun flag this causes.
+proc ld_drain {} {
+    global IR
+    after 20
+    be_ir $IR(READ)
+    be_dr [expr {72*32}] [string repeat 0 [expr {72*8}]] 1
+    ld_ctrl 2
+}
+
 proc ld_read_words {a n} {
     global IR
     set out {}
+    ld_drain
     ld_setaddr $a
     while {$n > 0} {
         set c [expr {$n > 64 ? 64 : $n}]
@@ -246,8 +257,7 @@ proc ld_read_words {a n} {
             set s [ld_status]
             if {!([dict get $s flags] & 8)} { break }
             # read FIFO ran dry (RDREQ not finished yet): clear the flag, drain what is left, retry this chunk
-            ld_ctrl 2
-            set a2 [expr {[dict get $s addr]}]
+            ld_drain
             ld_setaddr [expr {$a + 4*[llength $out]}]
         }
         if {$try >= 5} { fail "JTAG read underrun after 5 retries" }
